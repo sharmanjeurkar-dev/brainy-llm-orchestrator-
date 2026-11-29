@@ -1,0 +1,358 @@
+"""Antigravity MCP Bridge: slices contracts into context-safe chunks, runs local workers, and returns a ReviewPacket."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from typing import Any
+
+from agents.orchestrator import (
+    ChunkDomain,
+    build_review_packet,
+    classify_intent,
+    decompose_contract_into_chunks,
+    extract_interface_summary,
+    parse_and_validate_contract,
+    slice_prompt_into_rolling_chunks,
+)
+from gateway.router import extract_workspace_files, resolve_worker_model
+from gateway.schemas import (
+    ChatCompletionRequest,
+    ChatMessage,
+    OrchestratorConfig,
+    WorkspaceFileUpdate,
+    load_orchestrator_config,
+)
+from gateway.server import OllamaWorkerBackend, WorkerBackend
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+UNIVERSAL_ORCHESTRATOR_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "universal_orchestrator",
+    "description": (
+        "Execute an Antigravity Gemini contract or scoped task on local Apple Silicon GPU workers "
+        "(qwen314b-32k:latest for coding, qwen3-vl:8b for vision). "
+        "Multi-domain contracts are automatically sliced into small context-bounded chunks and returned "
+        "with a ReviewPacket so the Antigravity Gemini Architect reviews all output before finalizing."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "prompt": {
+                "type": "string",
+                "description": "Scoped task instruction authored by the Antigravity Gemini architect.",
+            },
+            "domain": {
+                "type": "string",
+                "description": (
+                    "Explicit domain chosen by Antigravity ('BACKEND', 'ML', 'UI', 'VISION', 'GENERAL_CODE', 'HYBRID'). "
+                    "Defaults to 'auto' only as a fallback when a caller omits domain."
+                ),
+                "default": "auto",
+            },
+            "contract_json": {
+                "type": "string",
+                "description": "Optional SystemContract JSON sliced into context-safe single-file worker chunks.",
+            },
+            "target_files": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional target workspace file paths to populate.",
+            },
+            "images": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional base64-encoded screenshots or UI mockups for qwen3-vl:8b.",
+            },
+        },
+        "required": ["prompt"],
+    },
+}
+
+
+async def universal_orchestrator(
+    prompt: str,
+    domain: str = "auto",
+    target_files: list[str] | None = None,
+    images: list[str] | None = None,
+    contract_json: str | None = None,
+    *,
+    config: OrchestratorConfig | None = None,
+    backend: WorkerBackend | None = None,
+) -> dict[str, Any]:
+    """Slice contracts into context-safe chunks, execute sequentially on M5 GPU, and return a ReviewPacket."""
+    if not prompt or not prompt.strip():
+        raise ValueError("universal_orchestrator requires a non-empty 'prompt'.")
+
+    resolved_config = config or load_orchestrator_config()
+    resolved_backend: WorkerBackend = backend or OllamaWorkerBackend(resolved_config)
+
+    validated_contract = (
+        parse_and_validate_contract(contract_json) if contract_json else None
+    )
+
+    # Fallback domain detection ONLY when the caller didn't explicitly pass a domain
+    effective_domain = domain
+    if effective_domain.strip().lower() == "auto":
+        routing = classify_intent(prompt, contract=validated_contract, config=resolved_config)
+        effective_domain = routing.domain
+
+    # Path A: Multi-chunk Contract Execution (keeps each local worker call inside its small safe context limit!)
+    if validated_contract is not None:
+        chunks = decompose_contract_into_chunks(
+            validated_contract,
+            has_images=bool(images),
+            config=resolved_config,
+        )
+        chunk_outputs: list[dict[str, Any]] = []
+        collected_files: list[WorkspaceFileUpdate] = []
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+
+        rolling_interfaces: list[str] = []
+        for chunk in chunks:
+            chunk_images = images if chunk.domain == "VISION" else None
+            prompt_with_continuity = chunk.scoped_prompt
+            if rolling_interfaces and chunk.domain != "VISION":
+                prior_summary = "\n".join(rolling_interfaces[-2:])
+                prompt_with_continuity = (
+                    f"PRIOR COMPLETED CHUNK INTERFACES (for continuity only):\n{prior_summary}\n\n"
+                    f"{chunk.scoped_prompt}"
+                )
+
+            chat_req = ChatCompletionRequest(
+                model=chunk.worker_model,
+                messages=[ChatMessage(role="user", content=prompt_with_continuity, images=chunk_images)],
+                max_tokens=chunk.max_output_tokens,
+                target_files=[chunk.target_file],
+            )
+            worker = resolve_worker_model(chat_req, resolved_config, domain=chunk.domain)
+            result = await resolved_backend.chat(worker, chat_req)
+
+            total_prompt_tokens += result.prompt_tokens
+            total_completion_tokens += result.completion_tokens
+            rolling_interfaces.append(
+                f"[{chunk.target_file}]: {extract_interface_summary(result.content)}"
+            )
+
+            updates = extract_workspace_files(
+                assistant_text=result.content,
+                prompt_text=chunk.scoped_prompt,
+                explicit_targets=[chunk.target_file],
+            )
+            collected_files.extend(updates)
+            chunk_outputs.append(
+                {
+                    "chunk_id": chunk.chunk_id,
+                    "domain": chunk.domain,
+                    "worker_model": worker.model_id,
+                    "target_file": chunk.target_file,
+                    "allocated_context_window": chunk.allocated_context_window,
+                    "content": result.content,
+                }
+            )
+
+        review_packet = build_review_packet(validated_contract, chunk_outputs)
+        return {
+            "status": "awaiting_architect_review",
+            "origin_id": "antigravity",
+            "domain": effective_domain,
+            "worker_model": chunk_outputs[-1]["worker_model"] if chunk_outputs else resolved_config.workers.coder.model_id,
+            "contract_validated": True,
+            "chunks": chunk_outputs,
+            "review_packet": review_packet.model_dump(),
+            "content": "\n\n".join(c["content"] for c in chunk_outputs),
+            "target_files": [u.model_dump() for u in collected_files],
+            "usage": {
+                "prompt_tokens": total_prompt_tokens,
+                "completion_tokens": total_completion_tokens,
+                "total_tokens": total_prompt_tokens + total_completion_tokens,
+            },
+        }
+
+    # Path B: Raw prompt execution — automatically slices 10K+ token prompts into sequential 4K-safe tasks
+    chunk_domain: ChunkDomain = (
+        effective_domain  # type: ignore[assignment]
+        if effective_domain in {"VISION", "BACKEND", "ML", "UI", "GENERAL_CODE"}
+        else "GENERAL_CODE"
+    )
+    rolling_tasks = slice_prompt_into_rolling_chunks(
+        prompt,
+        domain=chunk_domain,
+        target_file=(target_files[0] if target_files else "output.txt"),
+        config=resolved_config,
+    )
+
+    collected_content: list[str] = []
+    collected_updates: list[WorkspaceFileUpdate] = []
+    rolling_summaries: list[str] = []
+    prompt_tok_sum = 0
+    comp_tok_sum = 0
+    last_worker_id = resolved_config.workers.coder.model_id
+
+    for task_chunk in rolling_tasks:
+        task_prompt = task_chunk.scoped_prompt
+        if rolling_summaries and task_chunk.domain != "VISION":
+            task_prompt = (
+                "PRIOR TASK INTERFACE SUMMARY:\n"
+                + "\n".join(rolling_summaries[-2:])
+                + "\n\n"
+                + task_prompt
+            )
+        chat_req = ChatCompletionRequest(
+            model=task_chunk.worker_model,
+            messages=[
+                ChatMessage(
+                    role="user",
+                    content=task_prompt,
+                    images=(images if task_chunk.order == 1 else None),
+                )
+            ],
+            max_tokens=task_chunk.max_output_tokens,
+            target_files=target_files,
+        )
+        worker = resolve_worker_model(chat_req, resolved_config, domain=effective_domain)
+        last_worker_id = worker.model_id
+        result = await resolved_backend.chat(worker, chat_req)
+
+        prompt_tok_sum += result.prompt_tokens
+        comp_tok_sum += result.completion_tokens
+        collected_content.append(result.content)
+        rolling_summaries.append(extract_interface_summary(result.content))
+        collected_updates.extend(
+            extract_workspace_files(
+                assistant_text=result.content,
+                prompt_text=prompt,
+                explicit_targets=target_files,
+            )
+        )
+
+    return {
+        "status": "completed",
+        "origin_id": "antigravity",
+        "domain": effective_domain,
+        "worker_model": last_worker_id,
+        "contract_validated": False,
+        "tasks_executed": len(rolling_tasks),
+        "content": "\n\n".join(collected_content),
+        "target_files": [u.model_dump() for u in collected_updates],
+        "usage": {
+            "prompt_tokens": prompt_tok_sum,
+            "completion_tokens": comp_tok_sum,
+            "total_tokens": prompt_tok_sum + comp_tok_sum,
+        },
+    }
+
+
+class MCPBridgeServer:
+    """JSON-RPC 2.0 MCP server enabling Antigravity to discover and invoke `universal_orchestrator`."""
+
+    def __init__(
+        self,
+        config: OrchestratorConfig | None = None,
+        backend: WorkerBackend | None = None,
+    ) -> None:
+        self._config = config or load_orchestrator_config()
+        self._backend: WorkerBackend = backend or OllamaWorkerBackend(self._config)
+
+    async def handle_rpc(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        """Process a single JSON-RPC 2.0 MCP request or notification."""
+        method = message.get("method", "")
+        msg_id = message.get("id")
+        params = message.get("params") or {}
+
+        if msg_id is None:
+            return None
+
+        try:
+            if method == "initialize":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {
+                            "name": "universal-ai-orchestrator-mcp",
+                            "version": "0.3.0",
+                        },
+                    },
+                }
+
+            if method == "ping":
+                return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+            if method == "tools/list":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {"tools": [UNIVERSAL_ORCHESTRATOR_TOOL_SCHEMA]},
+                }
+
+            if method == "tools/call":
+                tool_name = params.get("name")
+                arguments = params.get("arguments") or {}
+                if tool_name != "universal_orchestrator":
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {"code": -32602, "message": f"Unknown MCP tool: '{tool_name}'"},
+                    }
+
+                payload = await universal_orchestrator(
+                    prompt=str(arguments.get("prompt", "")),
+                    domain=str(arguments.get("domain", "auto")),
+                    target_files=arguments.get("target_files"),
+                    images=arguments.get("images"),
+                    contract_json=arguments.get("contract_json"),
+                    config=self._config,
+                    backend=self._backend,
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(payload)}],
+                        "isError": False,
+                    },
+                }
+
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32601, "message": f"Method not found: '{method}'"},
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"Error: {exc}"}],
+                    "isError": True,
+                },
+            }
+
+    async def serve_stdio(self) -> None:
+        """Run the MCP JSON-RPC loop over stdin/stdout for Antigravity integration."""
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+
+        while True:
+            line = await reader.readline()
+            if not line:
+                break
+            raw = line.decode("utf-8").strip()
+            if not raw:
+                continue
+            request_obj = json.loads(raw)
+            response_obj = await self.handle_rpc(request_obj)
+            if response_obj is not None:
+                sys.stdout.write(json.dumps(response_obj) + "\n")
+                sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    asyncio.run(MCPBridgeServer().serve_stdio())

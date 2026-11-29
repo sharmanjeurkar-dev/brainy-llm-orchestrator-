@@ -1,0 +1,31 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Environment variables & API keys
+.env
+*.env
+
+# IDE & Editor files
+.vscode/
+.idea/
+.DS_Store
+
+# Test caches & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Logs
+*.log
+
+# Markdown files (ignore all except README.md)
+*.md
+!README.md

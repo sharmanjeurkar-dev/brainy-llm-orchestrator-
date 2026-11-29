@@ -1,0 +1,55 @@
+# Universal Hybrid AI Orchestrator — Hardware & Worker Rulebook
+# Read at startup by `load_orchestrator_config()` in `gateway/schemas.py`
+# Target Hardware: Apple Silicon M5 (16 GB Unified Memory, 12.5 GB Wired GPU Limit)
+
+hardware:
+  platform: "apple_silicon_m5"
+  unified_memory_gb: 16.0
+  gpu_wired_limit_mb: 12800
+  gpu_wired_limit_gb: 12.5
+  kv_cache_safety_reserve_gb: 1.5
+  max_loaded_models: 1
+  # Hard CPU thread cap prevents Ollama from ever saturating all Super Cores or freezing macOS UI
+  max_cpu_threads: 4
+  ollama_base_url: "http://localhost:11434"
+
+architect:
+  provider: "antigravity_host"
+  model_family: "gemini"
+  # "*" allows ANY Gemini model available in Antigravity at runtime (Flash, Pro, Carbon, Neon, Argon, etc.)
+  allowed_models:
+    - "*"
+  is_decision_maker: true
+  require_strict_contract: true
+
+workers:
+  coder:
+    model_id: "qwen314b-32k:latest"
+    role: "coder"
+    # "*" means ALL coding domains (Backend, ML, UI, CLI, SQL, DevOps, Scripting, Tests, etc.)
+    domains:
+      - "*"
+    allow_decision_making: false
+    quant: "Q4_K_M"
+    estimated_vram_gb: 9.3
+    # Elastic context: starts at 4096 (~9.7 GB, 100% GPU, zero freeze), scales up to 16384 (~11.0 GB ceiling)
+    default_context: 4096
+    max_context: 16384
+    think: false
+    temperature: 0.2
+    keep_alive: "2m"
+
+  vision:
+    model_id: "qwen3-vl:8b"
+    role: "vision"
+    domains:
+      - "VISION"
+      - "UI_AUDIT"
+    allow_decision_making: false
+    quant: "Q4_K_M"
+    estimated_vram_gb: 6.2
+    default_context: 8192
+    max_context: 24576
+    think: false
+    temperature: 0.1
+    keep_alive: "2m"

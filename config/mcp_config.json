@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "universal-orchestrator": {
+      "command": "/Users/sharmanjeurkar/Projects/orchestrator/.venv/bin/python",
+      "args": [
+        "-m",
+        "gateway.mcp_server"
+      ],
+      "cwd": "/Users/sharmanjeurkar/Projects/orchestrator",
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}
