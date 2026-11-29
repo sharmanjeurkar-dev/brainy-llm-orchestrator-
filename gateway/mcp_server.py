@@ -1,14 +1,15 @@
-"""Antigravity MCP Bridge: slices contracts into context-safe chunks, runs local workers, and returns a ReviewPacket."""
+"""Antigravity MCP Bridge: slices Gemini contracts/tasks across all domains and returns a ReviewPacket."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import sys
+from collections.abc import Callable
 from typing import Any
 
 from agents.orchestrator import (
-    ChunkDomain,
+    DomainCategory,
     build_review_packet,
     classify_intent,
     decompose_contract_into_chunks,
@@ -32,9 +33,8 @@ UNIVERSAL_ORCHESTRATOR_TOOL_SCHEMA: dict[str, Any] = {
     "name": "universal_orchestrator",
     "description": (
         "Execute an Antigravity Gemini contract or scoped task on local Apple Silicon GPU workers "
-        "(qwen314b-32k:latest for coding, qwen3-vl:8b for vision). "
-        "Multi-domain contracts are automatically sliced into small context-bounded chunks and returned "
-        "with a ReviewPacket so the Antigravity Gemini Architect reviews all output before finalizing."
+        "(qwen314b-32k:latest for all coding stacks, qwen3-vl:8b for vision). "
+        "Gemini in Antigravity owns all classification, contract design, and post-execution review."
     ),
     "inputSchema": {
         "type": "object",
@@ -45,15 +45,12 @@ UNIVERSAL_ORCHESTRATOR_TOOL_SCHEMA: dict[str, Any] = {
             },
             "domain": {
                 "type": "string",
-                "description": (
-                    "Explicit domain chosen by Antigravity ('BACKEND', 'ML', 'UI', 'VISION', 'GENERAL_CODE', 'HYBRID'). "
-                    "Defaults to 'auto' only as a fallback when a caller omits domain."
-                ),
-                "default": "auto",
+                "enum": ["BACKEND", "ML", "UI", "VISION", "GENERAL_CODE", "SYSTEM_DESIGN", "HYBRID"],
+                "description": "Domain classified by the calling Gemini model in Antigravity.",
             },
             "contract_json": {
                 "type": "string",
-                "description": "Optional SystemContract JSON sliced into context-safe single-file worker chunks.",
+                "description": "Optional SystemContract JSON sliced into context-safe worker chunks.",
             },
             "target_files": {
                 "type": "array",
@@ -66,22 +63,23 @@ UNIVERSAL_ORCHESTRATOR_TOOL_SCHEMA: dict[str, Any] = {
                 "description": "Optional base64-encoded screenshots or UI mockups for qwen3-vl:8b.",
             },
         },
-        "required": ["prompt"],
+        "required": ["prompt", "domain"],
     },
 }
 
 
 async def universal_orchestrator(
     prompt: str,
-    domain: str = "auto",
+    domain: str | None = None,
     target_files: list[str] | None = None,
     images: list[str] | None = None,
     contract_json: str | None = None,
     *,
+    antigravity_host: Callable[[str], str | dict[str, Any]] | None = None,
     config: OrchestratorConfig | None = None,
     backend: WorkerBackend | None = None,
 ) -> dict[str, Any]:
-    """Slice contracts into context-safe chunks, execute sequentially on M5 GPU, and return a ReviewPacket."""
+    """Slice Antigravity contracts/prompts into 4K-safe tasks, execute on M5 GPU, and return a ReviewPacket."""
     if not prompt or not prompt.strip():
         raise ValueError("universal_orchestrator requires a non-empty 'prompt'.")
 
@@ -92,13 +90,20 @@ async def universal_orchestrator(
         parse_and_validate_contract(contract_json) if contract_json else None
     )
 
-    # Fallback domain detection ONLY when the caller didn't explicitly pass a domain
-    effective_domain = domain
-    if effective_domain.strip().lower() == "auto":
-        routing = classify_intent(prompt, contract=validated_contract, config=resolved_config)
-        effective_domain = routing.domain
+    # 100% Antigravity-driven routing: uses Antigravity's explicit domain or SystemContract
+    explicit_decision = (
+        domain if (domain and domain.strip().lower() != "auto") else None
+    )
+    routing = classify_intent(
+        prompt,
+        contract=validated_contract,
+        antigravity_decision=explicit_decision,
+        antigravity_host=antigravity_host,
+        config=resolved_config,
+    )
+    effective_domain: DomainCategory = routing.domain
 
-    # Path A: Multi-chunk Contract Execution (keeps each local worker call inside its small safe context limit!)
+    # Path A: Multi-chunk Contract Execution
     if validated_contract is not None:
         chunks = decompose_contract_into_chunks(
             validated_contract,
@@ -107,10 +112,10 @@ async def universal_orchestrator(
         )
         chunk_outputs: list[dict[str, Any]] = []
         collected_files: list[WorkspaceFileUpdate] = []
+        rolling_interfaces: list[str] = []
         total_prompt_tokens = 0
         total_completion_tokens = 0
 
-        rolling_interfaces: list[str] = []
         for chunk in chunks:
             chunk_images = images if chunk.domain == "VISION" else None
             prompt_with_continuity = chunk.scoped_prompt
@@ -171,15 +176,10 @@ async def universal_orchestrator(
             },
         }
 
-    # Path B: Raw prompt execution — automatically slices 10K+ token prompts into sequential 4K-safe tasks
-    chunk_domain: ChunkDomain = (
-        effective_domain  # type: ignore[assignment]
-        if effective_domain in {"VISION", "BACKEND", "ML", "UI", "GENERAL_CODE"}
-        else "GENERAL_CODE"
-    )
+    # Path B: All-domain continuous rolling prompt execution (works for BACKEND, ML, UI, VISION, HYBRID, GENERAL_CODE)
     rolling_tasks = slice_prompt_into_rolling_chunks(
         prompt,
-        domain=chunk_domain,
+        domain=effective_domain,
         target_file=(target_files[0] if target_files else "output.txt"),
         config=resolved_config,
     )
@@ -275,7 +275,7 @@ class MCPBridgeServer:
                         "capabilities": {"tools": {}},
                         "serverInfo": {
                             "name": "universal-ai-orchestrator-mcp",
-                            "version": "0.3.0",
+                            "version": "0.3.1",
                         },
                     },
                 }
@@ -302,7 +302,7 @@ class MCPBridgeServer:
 
                 payload = await universal_orchestrator(
                     prompt=str(arguments.get("prompt", "")),
-                    domain=str(arguments.get("domain", "auto")),
+                    domain=arguments.get("domain"),
                     target_files=arguments.get("target_files"),
                     images=arguments.get("images"),
                     contract_json=arguments.get("contract_json"),
