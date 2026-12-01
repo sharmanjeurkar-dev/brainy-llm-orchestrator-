@@ -11,6 +11,7 @@ import argparse
 import json
 import re
 import subprocess
+import time
 from typing import Any
 
 BOT_LOGINS = {"coderabbitai[bot]", "greptile-apps[bot]"}
@@ -142,6 +143,7 @@ def sync_pr_issues(repo: str, pr_number: int) -> list[str]:
         ).strip()
         created_urls.append(out)
         print(f"Created issue for comment {cid}: {out}")
+        time.sleep(1.5)
 
     return created_urls
 
