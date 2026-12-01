@@ -105,20 +105,16 @@ async def universal_orchestrator(
     )
     effective_domain: DomainCategory = routing.domain
 
-    # Path A: Multi-chunk Contract Execution with Conditional Vision Gate & Buffered Settled Queue
+    # Path A: Multi-chunk Contract Execution — Gate First, Pure Coder Queue Second
     if validated_contract is not None:
-        vision_gate_open = should_open_vision_gate(
-            has_images=bool(images),
-            ui_contract=validated_contract.ui_contract,
-            domain=effective_domain,
-        )
-        chunks = decompose_contract_into_chunks(
+        # 1. Queue ONLY pure coder chunks upfront so pending code work is safely buffered without Vision mixed in
+        coder_chunks = decompose_contract_into_chunks(
             validated_contract,
-            has_images=vision_gate_open,
+            has_images=False,
             config=resolved_config,
         )
-        # Buffered queue guarantees pending coder chunks are preserved across Vision -> Coder reloads
-        pending_queue = deque(chunks)
+        pending_coder_queue = deque(coder_chunks)
+
         chunk_outputs: list[dict[str, Any]] = []
         collected_files: list[WorkspaceFileUpdate] = []
         rolling_interfaces: list[str] = []
@@ -127,12 +123,53 @@ async def universal_orchestrator(
         total_completion_tokens = 0
         is_live_ollama = isinstance(resolved_backend, OllamaWorkerBackend)
 
-        while pending_queue:
-            chunk = pending_queue.popleft()
-            chunk_images = images if chunk.domain == "VISION" else None
-
+        # 2. Conditional Vision Gate runs ONCE *before* draining the coder queue (0 ms overhead when closed!)
+        vision_gate_open = should_open_vision_gate(
+            has_images=bool(images),
+            ui_contract=validated_contract.ui_contract,
+            domain=effective_domain,
+        )
+        if vision_gate_open:
+            vision_worker_cfg = resolved_config.workers.vision
             if is_live_ollama:
-                await async_handoff_gpu_model(chunk.worker_model, resolved_config)
+                await async_handoff_gpu_model(vision_worker_cfg.model_id, resolved_config)
+
+            vision_prompt = (
+                f"ARCHITECTURE CONTEXT: {validated_contract.system_architecture.overview}\n"
+                "Extract structured UI layout, colors, spacing, and component hierarchy JSON from the attached image."
+            )
+            vision_req = ChatCompletionRequest(
+                model=vision_worker_cfg.model_id,
+                messages=[ChatMessage(role="user", content=vision_prompt, images=images)],
+                max_tokens=1024,
+                target_files=["vision_spec.json"],
+            )
+            vision_res = await resolved_backend.chat(vision_worker_cfg, vision_req)
+            total_prompt_tokens += vision_res.prompt_tokens
+            total_completion_tokens += vision_res.completion_tokens
+            extracted_visual_json = vision_res.content.strip()
+
+            # Immediately release Vision VRAM + wait settle interval BEFORE coder queue starts
+            if is_live_ollama:
+                await async_unload_model(vision_worker_cfg.model_id, resolved_config)
+
+            chunk_outputs.append(
+                {
+                    "chunk_id": "gate_00_vision",
+                    "domain": "VISION",
+                    "worker_model": vision_worker_cfg.model_id,
+                    "target_file": "vision_spec.json",
+                    "allocated_context_window": vision_worker_cfg.default_context,
+                    "content": vision_res.content,
+                }
+            )
+        elif is_live_ollama and pending_coder_queue:
+            # Ensure no leftover vision model is occupying VRAM before starting the coder run
+            await async_handoff_gpu_model(resolved_config.workers.coder.model_id, resolved_config)
+
+        # 3. Drain pure coder queue straight through on warm `qwen314b-32k:latest` (`keep_alive: "6m"`)
+        while pending_coder_queue:
+            chunk = pending_coder_queue.popleft()
 
             prompt_with_continuity = chunk.scoped_prompt
             if chunk.domain == "UI" and extracted_visual_json:
@@ -140,7 +177,13 @@ async def universal_orchestrator(
                     f"{chunk.scoped_prompt}\n\n"
                     f"EXTRACTED VISUAL SPEC FROM VISION GATE:\n{extracted_visual_json}"
                 )
-            elif rolling_interfaces and chunk.domain != "VISION":
+                if rolling_interfaces:
+                    prior_summary = "\n".join(rolling_interfaces[-2:])
+                    prompt_with_continuity = (
+                        f"PRIOR COMPLETED CHUNK INTERFACES (for continuity only):\n{prior_summary}\n\n"
+                        f"{prompt_with_continuity}"
+                    )
+            elif rolling_interfaces:
                 prior_summary = "\n".join(rolling_interfaces[-2:])
                 prompt_with_continuity = (
                     f"PRIOR COMPLETED CHUNK INTERFACES (for continuity only):\n{prior_summary}\n\n"
@@ -149,7 +192,7 @@ async def universal_orchestrator(
 
             chat_req = ChatCompletionRequest(
                 model=chunk.worker_model,
-                messages=[ChatMessage(role="user", content=prompt_with_continuity, images=chunk_images)],
+                messages=[ChatMessage(role="user", content=prompt_with_continuity)],
                 max_tokens=chunk.max_output_tokens,
                 target_files=[chunk.target_file],
             )
@@ -158,17 +201,9 @@ async def universal_orchestrator(
 
             total_prompt_tokens += result.prompt_tokens
             total_completion_tokens += result.completion_tokens
-
-            if chunk.domain == "VISION":
-                # Isolate visual output cleanly so raw vision state never leaks into non-UI chunks,
-                # then immediately release Vision VRAM + settle before popping the next queued Coder chunk!
-                extracted_visual_json = result.content.strip()
-                if is_live_ollama:
-                    await async_unload_model(worker.model_id, resolved_config)
-            else:
-                rolling_interfaces.append(
-                    f"[{chunk.target_file}]: {extract_interface_summary(result.content)}"
-                )
+            rolling_interfaces.append(
+                f"[{chunk.target_file}]: {extract_interface_summary(result.content)}"
+            )
 
             updates = extract_workspace_files(
                 assistant_text=result.content,

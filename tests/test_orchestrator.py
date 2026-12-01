@@ -167,6 +167,40 @@ async def test_chunked_execution_and_architect_review_packet() -> None:
     assert len(res["chunks"]) == 2
     assert res["review_packet"]["requires_architect_review"] is True
 
+    # Verify Vision Gate runs BEFORE pure coder queue when UIContract + images are attached,
+    # and stays CLOSED when images are attached to a non-UI Backend-only contract!
+    res_with_vision = await universal_orchestrator(
+        prompt="Implement live trading order feed from mockup",
+        domain="HYBRID",
+        contract_json=contract_str,
+        images=["base64_mockup_payload"],
+        config=config,
+        backend=stub,
+    )
+    assert [c["domain"] for c in res_with_vision["chunks"]] == ["VISION", "BACKEND", "UI"]
+    assert res_with_vision["chunks"][0]["chunk_id"] == "gate_00_vision"
+    assert res_with_vision["chunks"][0]["worker_model"] == config.workers.vision.model_id
+    assert all(c["worker_model"] == config.workers.coder.model_id for c in res_with_vision["chunks"][1:])
+
+    backend_only_contract = {
+        "system_architecture": {"overview": "Backend only REST service."},
+        "backend_contract": {
+            "language": "python",
+            "framework": "FastAPI",
+            "target_file": "backend/api.py",
+            "endpoints": [{"method": "GET", "path": "/health"}],
+        },
+    }
+    res_gate_closed = await universal_orchestrator(
+        prompt="Implement health endpoint",
+        domain="BACKEND",
+        contract_json=json.dumps(backend_only_contract),
+        images=["stray_image_ignored_for_backend"],
+        config=config,
+        backend=stub,
+    )
+    assert [c["domain"] for c in res_gate_closed["chunks"]] == ["BACKEND"]
+
     huge_10k_token_prompt = ("Implement module section with validation rules.\n" * 650)
     for dom in ("BACKEND", "UI", "ML", "HYBRID", "GENERAL_CODE"):
         rolling = slice_prompt_into_rolling_chunks(
