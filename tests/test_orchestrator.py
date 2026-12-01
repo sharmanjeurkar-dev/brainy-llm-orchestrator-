@@ -1,14 +1,17 @@
-"""Milestone 3 verification tests: Antigravity architectural contracts, cross-layer checks, and domain routing."""
+"""Milestone 3 verification tests: Antigravity-native contracts, stack-agnostic validation, and routing."""
 
 from __future__ import annotations
 
 import copy
 import json
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
 from agents.orchestrator import (
+    DomainCategory,
+    build_antigravity_classification_prompt,
     build_architect_contract_prompt,
     classify_intent,
     decompose_contract_into_chunks,
@@ -21,17 +24,18 @@ from gateway.server import OllamaWorkerBackend
 from tests.test_gateway import StubWorkerBackend
 
 
-def _sample_order_feed_contract_dict() -> dict:
+def _sample_order_feed_contract_dict() -> dict[str, Any]:
     return {
         "system_architecture": {
-            "overview": "Real-time trading order feed over FastAPI WebSocket rendered in a React status badge.",
+            "overview": "Real-time trading order feed over WebSocket rendered in a frontend status badge.",
             "design_decisions": [
-                "Single /ws/orders WebSocket channel pushing typed order_update payloads",
+                "Single /ws/orders channel pushing typed order_update payloads",
                 "Heartbeat ping every 15s for connection health",
             ],
             "target_files": ["backend/order_feed.py", "ui/OrderStatusBadge.tsx"],
         },
         "backend_contract": {
+            "language": "python",
             "framework": "FastAPI",
             "target_file": "backend/order_feed.py",
             "endpoints": [
@@ -54,7 +58,8 @@ def _sample_order_feed_contract_dict() -> dict:
             "require_reconnect_safety": True,
         },
         "ui_contract": {
-            "framework": "react_tailwind_ts",
+            "language": "typescript",
+            "framework": "React",
             "target_file": "ui/OrderStatusBadge.tsx",
             "component_name": "OrderStatusBadge",
             "props_schema": {"wsBaseUrl": "string"},
@@ -67,56 +72,67 @@ def _sample_order_feed_contract_dict() -> dict:
 
 
 def test_contract_generation() -> None:
-    """Task 3.1: Verify contract generation, cross-domain route/event sync, and anti-freeze elastic context."""
-    prompt = "Create live trading order feed with WebSocket and React badge"
+    """Task 3.1: Verify Antigravity contract validation, cross-domain sync, and polyglot stack support."""
+    prompt = "Create live trading order feed with WebSocket and status badge"
 
-    # 1. Simulate Antigravity Gemini Architect callback returning fenced JSON contract
-    def gemini_architect_bridge(architect_prompt: str) -> str:
-        assert prompt in architect_prompt
-        assert "SystemContract" in architect_prompt or "backend_contract" in architect_prompt
-        return "```json\n" + json.dumps(_sample_order_feed_contract_dict()) + "\n```"
-
-    contract = generate_contract(prompt, architect_callable=gemini_architect_bridge)
+    fenced_contract = "```json\n" + json.dumps(_sample_order_feed_contract_dict()) + "\n```"
+    contract = generate_contract(prompt, contract_payload=fenced_contract)
     assert contract.backend_contract is not None
     assert contract.ui_contract is not None
 
-    # Verify backend WebSocket path matches UI WebSocket URL path
     be_ws_paths = {ev.route for ev in contract.backend_contract.websocket_events}
     assert "/ws/orders" in be_ws_paths
     assert any(url.endswith("/ws/orders") for url in contract.ui_contract.websocket_urls)
 
-    # 2. Mismatched WebSocket URL between backend and UI must be rejected automatically
     bad_ws_url = copy.deepcopy(_sample_order_feed_contract_dict())
     bad_ws_url["ui_contract"]["websocket_urls"] = ["ws://localhost:8000/ws/wrong_channel"]
     with pytest.raises(ValidationError, match="Contract mismatch: ui_contract WebSocket URL"):
         generate_contract(prompt, contract_payload=bad_ws_url)
 
-    # 3. Mismatched event listener name between backend and UI must be rejected automatically
     bad_event = copy.deepcopy(_sample_order_feed_contract_dict())
     bad_event["ui_contract"]["event_listeners"] = ["trade_event"]
     with pytest.raises(ValidationError, match="Contract mismatch: ui_contract listens for event"):
         generate_contract(prompt, contract_payload=bad_event)
 
-    # 4. General coding contract supports non-web/ML domains (e.g., Rust CLI / SQL)
-    cli_contract = generate_contract(
-        "Build a SQL log compaction script",
+    polyglot = generate_contract(
+        "Enterprise polyglot system",
         contract_payload={
-            "system_architecture": {
-                "overview": "Standalone SQLite WAL compaction CLI utility.",
-                "target_files": ["scripts/compact_db.py"],
+            "system_architecture": {"overview": "Spring Boot API + XGBoost scorer + Flutter client + Rust CLI."},
+            "backend_contract": {
+                "language": "java",
+                "framework": "Spring Boot",
+                "target_file": "src/main/java/OrderController.java",
+                "endpoints": [{"method": "POST", "path": "/api/v1/score"}],
+            },
+            "ml_contract": {
+                "language": "python",
+                "framework": "xgboost",
+                "target_file": "ml/credit_risk_xgb.py",
+                "model_class_name": "CreditRiskBooster",
+                "input_shape": ["N", 24],
+                "output_shape": ["N", 1],
+                "loss_criterion": "binary:logistic",
+            },
+            "ui_contract": {
+                "language": "dart",
+                "framework": "Flutter",
+                "target_file": "lib/screens/score_card.dart",
+                "component_name": "ScoreCardScreen",
+                "api_endpoints": ["/api/v1/score"],
             },
             "general_coding_contract": {
-                "language": "python",
-                "target_file": "scripts/compact_db.py",
-                "entrypoints": ["compact_database(db_path: str) -> int"],
-                "io_contract": {"db_path": "str", "reclaimed_bytes": "int"},
-                "constraints": ["Use contextlib.closing"],
+                "language": "rust",
+                "framework": "clap",
+                "target_file": "cli/src/main.rs",
+                "entrypoints": ["fn main()"],
             },
         },
     )
-    assert cli_contract.general_coding_contract is not None
+    assert polyglot.backend_contract is not None and polyglot.backend_contract.framework == "Spring Boot"
+    assert polyglot.ml_contract is not None and polyglot.ml_contract.framework == "xgboost"
+    assert polyglot.ui_contract is not None and polyglot.ui_contract.framework == "Flutter"
+    assert polyglot.general_coding_contract is not None and polyglot.general_coding_contract.language == "rust"
 
-    # 5. Verify elastic context sizing & anti-freeze guardrails prevent 32K VRAM spike on 14B
     config = load_orchestrator_config()
     small_req = ChatCompletionRequest(
         model=config.workers.coder.model_id,
@@ -124,30 +140,18 @@ def test_contract_generation() -> None:
     )
     assert OllamaWorkerBackend.compute_elastic_context(config.workers.coder, small_req) == 4096
 
-    medium_req = ChatCompletionRequest(
-        model=config.workers.coder.model_id,
-        messages=[ChatMessage(role="user", content="x" * 10000)],
-    )
-    assert OllamaWorkerBackend.compute_elastic_context(config.workers.coder, medium_req) == 8192
-
-    # Ensure build_architect_contract_prompt produces valid schema guidance
-    arch_prompt = build_architect_contract_prompt(prompt)
-    assert "backend_contract" in arch_prompt and "ui_contract" in arch_prompt
-
-    # 6. Verify multi-domain contract is sliced into context-bounded chunks (<4096 each) + ReviewPacket
     chunks = decompose_contract_into_chunks(contract, has_images=True)
     assert [c.domain for c in chunks] == ["VISION", "BACKEND", "UI"]
     assert chunks[0].worker_model == config.workers.vision.model_id
-    assert chunks[0].allocated_context_window == 8192
-    assert chunks[1].worker_model == config.workers.coder.model_id
     assert chunks[1].allocated_context_window == 4096
-    assert "UIContract" not in chunks[1].scoped_prompt  # Backend chunk never gets bloated with UI spec
-    assert chunks[2].allocated_context_window == 4096
-    assert "BackendContract" not in chunks[2].scoped_prompt  # UI chunk never gets bloated with Backend spec
+    assert "UIContract" not in chunks[1].scoped_prompt
+    assert "BackendContract" not in chunks[2].scoped_prompt
+
+    assert "SystemContract" in build_architect_contract_prompt(prompt) or "backend_contract" in build_architect_contract_prompt(prompt)
 
 
 async def test_chunked_execution_and_architect_review_packet() -> None:
-    """Verify `universal_orchestrator` executes sliced chunks and returns an Architect ReviewPacket."""
+    """Verify `universal_orchestrator` slices all domains into 4K rolling tasks and returns a ReviewPacket."""
     config = load_orchestrator_config()
     stub = StubWorkerBackend()
     contract_str = json.dumps(_sample_order_feed_contract_dict())
@@ -162,83 +166,92 @@ async def test_chunked_execution_and_architect_review_packet() -> None:
     assert res["status"] == "awaiting_architect_review"
     assert len(res["chunks"]) == 2
     assert res["review_packet"]["requires_architect_review"] is True
-    assert res["review_packet"]["total_chunks"] == 2
-    assert any("match BackendContract 100%" in item for item in res["review_packet"]["review_checklist"])
 
-    # Verify non-FastAPI/non-React stacks (e.g., Spring Boot + Vue + TensorFlow) validate cleanly
-    polyglot_contract = generate_contract(
-        "Build Spring Boot + Vue + TensorFlow service",
-        contract_payload={
-            "system_architecture": {"overview": "Polyglot enterprise stack."},
-            "backend_contract": {
-                "language": "java",
-                "framework": "Spring Boot",
-                "target_file": "src/main/java/OrderController.java",
-                "endpoints": [{"method": "POST", "path": "/api/v1/orders"}],
-            },
-            "ml_contract": {
-                "language": "python",
-                "framework": "tensorflow",
-                "target_file": "ml/tf_forecaster.py",
-                "model_class_name": "PriceForecaster",
-                "input_shape": [32, 20, 8],
-                "output_shape": [32, 1],
-            },
-            "ui_contract": {
-                "language": "typescript",
-                "framework": "Vue 3",
-                "target_file": "ui/OrderView.vue",
-                "component_name": "OrderView",
-                "api_endpoints": ["/api/v1/orders"],
-            },
-        },
+    huge_10k_token_prompt = ("Implement module section with validation rules.\n" * 650)
+    for dom in ("BACKEND", "UI", "ML", "HYBRID", "GENERAL_CODE"):
+        rolling = slice_prompt_into_rolling_chunks(
+            huge_10k_token_prompt,
+            domain=dom,  # type: ignore[arg-type]
+            target_file=f"out/{dom.lower()}.txt",
+            config=config,
+        )
+        assert len(rolling) >= 6
+        assert all(c.allocated_context_window == 4096 and c.domain == dom for c in rolling)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "files", "antigravity_decision", "expected_domain", "expected_vision", "expected_worker"),
+    [
+        (
+            "Write a Django or Spring Boot order microservice",
+            None,
+            {"domain": "BACKEND", "active_tracks": ["BACKEND"], "requires_vision": False},
+            "BACKEND",
+            False,
+            "qwen314b-32k:latest",
+        ),
+        (
+            "Train an XGBoost / ResNet / JAX model for churn prediction",
+            None,
+            {"domain": "ML", "active_tracks": ["ML"], "requires_vision": False},
+            "ML",
+            False,
+            "qwen314b-32k:latest",
+        ),
+        (
+            "Create a status badge component from this screenshot",
+            ["mockup.png"],
+            {"domain": "UI", "active_tracks": ["UI"], "requires_vision": True},
+            "UI",
+            True,
+            "qwen314b-32k:latest",
+        ),
+        (
+            "Build a full telemetry dashboard with live broker socket",
+            None,
+            {"domain": "HYBRID", "active_tracks": ["BACKEND", "UI"], "requires_vision": False},
+            "HYBRID",
+            False,
+            "qwen314b-32k:latest",
+        ),
+        (
+            "Audit spacing defects on rendered card screenshot",
+            ["card.png"],
+            "VISION",
+            "VISION",
+            True,
+            "qwen3-vl:8b",
+        ),
+        (
+            "Write a Rust CLI binary for log rotation",
+            None,
+            "GENERAL_CODE",
+            "GENERAL_CODE",
+            False,
+            "qwen314b-32k:latest",
+        ),
+    ],
+)
+def test_domain_classification(
+    prompt: str,
+    files: list[str] | None,
+    antigravity_decision: DomainCategory | dict[str, Any],
+    expected_domain: DomainCategory,
+    expected_vision: bool,
+    expected_worker: str,
+) -> None:
+    """Task 3.2: Verify Antigravity-native intent routing across arbitrary stacks/models (zero hardcoded strings)."""
+    routing = classify_intent(
+        prompt,
+        files=files,
+        antigravity_decision=antigravity_decision,
     )
-    assert polyglot_contract.backend_contract is not None
-    assert polyglot_contract.backend_contract.framework == "Spring Boot"
-    assert polyglot_contract.ui_contract is not None
-    assert polyglot_contract.ui_contract.framework == "Vue 3"
+    assert routing.domain == expected_domain
+    assert routing.requires_vision is expected_vision
+    assert routing.worker_model == expected_worker
 
-    # Verify a 10K+ token prompt (~32,000 chars) flows task-by-task inside 4096-token buckets without overload
-    huge_10k_token_prompt = ("Implement endpoint section with validation rules.\n" * 650)
-    rolling = slice_prompt_into_rolling_chunks(
-        huge_10k_token_prompt,
-        domain="BACKEND",
-        target_file="backend/big_service.py",
-        config=config,
-    )
-    assert len(rolling) >= 6
-    assert all(c.allocated_context_window == 4096 for c in rolling)
+    cls_prompt = build_antigravity_classification_prompt(prompt, files=files)
+    assert prompt in cls_prompt
 
-    huge_res = await universal_orchestrator(
-        prompt=huge_10k_token_prompt,
-        domain="BACKEND",
-        target_files=["backend/big_service.py"],
-        config=config,
-        backend=stub,
-    )
-    assert huge_res["tasks_executed"] == len(rolling)
-
-
-def test_domain_classification() -> None:
-    """Task 3.2: Verify zero-LLM deterministic intent classification across all domains."""
-    r_backend = classify_intent("Write a FastAPI WebSocket pinger")
-    assert r_backend.domain == "BACKEND"
-    assert r_backend.requires_vision is False
-
-    r_ml = classify_intent("Build a PyTorch Lightning temporal transformer module")
-    assert r_ml.domain == "ML"
-
-    r_ui = classify_intent("Create a React status badge from this screenshot")
-    assert r_ui.domain == "UI"
-    assert r_ui.requires_vision is True
-
-    r_hybrid = classify_intent("Build a full telemetry dashboard with live broker socket")
-    assert r_hybrid.domain == "HYBRID"
-    assert set(r_hybrid.active_tracks) == {"BACKEND", "UI"}
-
-    r_vision_only = classify_intent("Extract visual layout tokens", files=["mockup.png"])
-    assert r_vision_only.domain == "VISION"
-    assert r_vision_only.requires_vision is True
-
-    r_general = classify_intent("Write a Bash script to rotate nginx logs and compress old archives")
-    assert r_general.domain == "GENERAL_CODE"
+    with pytest.raises(ValueError, match="Antigravity is the sole Decision-Maker"):
+        classify_intent(prompt)

@@ -1,4 +1,11 @@
-"""Milestone 3: Stack-Agnostic Contract Schemas, Continuous Rolling Chunker & Domain Classifier."""
+"""Milestone 3: Stack-Agnostic Contract Schemas, All-Domain Rolling Chunker & Antigravity Host Routing.
+
+Architecture Note:
+    Antigravity itself (using whichever Gemini model is active in the user's Antigravity session) is the
+    SOLE Architect and Decision-Maker. Python never calls external cloud API keys and never uses regex or
+    local Ollama models to guess intents: Antigravity authors `AntigravityIntentDecision` and `SystemContract`
+    directly and passes them into these validators and chunkers.
+"""
 
 from __future__ import annotations
 
@@ -22,7 +29,6 @@ DomainCategory = Literal[
     "SYSTEM_DESIGN",
     "HYBRID",
 ]
-ChunkDomain = Literal["VISION", "BACKEND", "ML", "UI", "GENERAL_CODE"]
 
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"})
 _SIGNATURE_LINE_RE = re.compile(
@@ -74,13 +80,27 @@ def extract_interface_summary(generated_text: str, max_chars: int = 750) -> str:
     return summary[:max_chars]
 
 
+def _extract_json_payload(raw_output: str | dict[str, Any]) -> dict[str, Any]:
+    """Parse JSON authored by Antigravity, stripping optional markdown code fences."""
+    if isinstance(raw_output, dict):
+        return raw_output
+    cleaned = raw_output.strip()
+    fence_match = re.search(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object from Antigravity Architect, got {type(parsed).__name__}.")
+    return parsed
+
+
 # ---------------------------------------------------------------------------
 # Task 3.1: Stack-Agnostic Architectural Contract Schemas
 # ---------------------------------------------------------------------------
 
 
 class SystemArchitecture(BaseModel):
-    """High-level architectural summary authored by the Gemini model in Antigravity."""
+    """High-level architectural summary authored by the active model in Antigravity."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -112,13 +132,13 @@ class WebSocketEventSpec(BaseModel):
 
 
 class BackendContract(BaseModel):
-    """Stack-agnostic Backend contract (FastAPI, Django, Flask, Spring Boot, Express, Go, Rust, etc.)."""
+    """Stack-agnostic Backend contract (any language or framework: FastAPI, Django, Spring Boot, Go, Rust, etc.)."""
 
     model_config = ConfigDict(extra="forbid")
 
     language: str = Field(default="python", min_length=1)
     framework: str = Field(
-        default="FastAPI",
+        default="any",
         min_length=1,
         description="Any backend framework: FastAPI, Django, Flask, Spring Boot, Express, NestJS, Gin, Axum, etc.",
     )
@@ -138,15 +158,15 @@ class BackendContract(BaseModel):
 
 
 class MLContract(BaseModel):
-    """Stack-agnostic ML / Data Science contract (PyTorch, Lightning, TensorFlow, JAX, Scikit-Learn, XGBoost, etc.)."""
+    """Stack-agnostic ML / AI contract (any model architecture or library: PyTorch, TF, JAX, XGBoost, sklearn, etc.)."""
 
     model_config = ConfigDict(extra="forbid")
 
     language: str = Field(default="python", min_length=1)
     framework: str = Field(
-        default="pytorch",
+        default="any",
         min_length=1,
-        description="Any ML framework: pytorch, pytorch_lightning, tensorflow, keras, jax, sklearn, xgboost, etc.",
+        description="Any ML library: pytorch, pytorch_lightning, tensorflow, keras, jax, sklearn, xgboost, etc.",
     )
     target_file: str = Field(default="ml/model.py", min_length=1)
     model_class_name: str = Field(min_length=1)
@@ -157,13 +177,13 @@ class MLContract(BaseModel):
 
 
 class UIContract(BaseModel):
-    """Stack-agnostic Frontend/UI contract (React, Vue, Svelte, Angular, Next.js, Flutter, SwiftUI, HTML/CSS, etc.)."""
+    """Stack-agnostic UI contract (any frontend/mobile stack: React, Vue, Svelte, Angular, Flutter, SwiftUI, etc.)."""
 
     model_config = ConfigDict(extra="forbid")
 
     language: str = Field(default="typescript", min_length=1)
     framework: str = Field(
-        default="react_tailwind_ts",
+        default="any",
         min_length=1,
         description="Any UI stack: React, Vue, Svelte, Angular, Next.js, Flutter, SwiftUI, Jetpack Compose, HTML/CSS, etc.",
     )
@@ -174,6 +194,14 @@ class UIContract(BaseModel):
     api_endpoints: list[str] = Field(default_factory=list)
     websocket_urls: list[str] = Field(default_factory=list)
     event_listeners: list[str] = Field(default_factory=list)
+    animations: list[str] = Field(
+        default_factory=list,
+        description="Optional CSS keyframes, spring transitions, hover/active micro-interactions.",
+    )
+    audio_cues: dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional event -> Web Audio synth / sound effect triggers (e.g., {'order_filled': 'chime_880hz'}).",
+    )
 
 
 class GeneralCodingContract(BaseModel):
@@ -250,18 +278,18 @@ class SystemContract(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Continuous Task-by-Task Rolling Chunk Slicer & Architect Review Handoff
+# All-Domain Continuous Rolling Chunk Slicer & Architect Review Handoff
 # ---------------------------------------------------------------------------
 
 
 class WorkChunk(BaseModel):
-    """Single context-bounded unit of work sliced for continuous task-by-task GPU execution."""
+    """Single context-bounded unit of work sliced for continuous task-by-task GPU execution across ANY domain."""
 
     model_config = ConfigDict(extra="forbid")
 
     chunk_id: str
     order: int
-    domain: ChunkDomain
+    domain: DomainCategory
     worker_model: str
     target_file: str
     scoped_prompt: str
@@ -271,7 +299,7 @@ class WorkChunk(BaseModel):
 
 
 class OrchestratorReviewPacket(BaseModel):
-    """Structured review bundle returned to Gemini in Antigravity so the Architect verifies every chunk."""
+    """Structured review bundle returned to Antigravity so the Architect verifies every chunk."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -285,13 +313,13 @@ class OrchestratorReviewPacket(BaseModel):
 def slice_prompt_into_rolling_chunks(
     prompt: str,
     *,
-    domain: ChunkDomain = "GENERAL_CODE",
+    domain: DomainCategory,
     target_file: str = "output.txt",
     soft_input_token_limit: int = 1800,
     max_output_tokens: int = 1536,
     config: OrchestratorConfig | None = None,
 ) -> list[WorkChunk]:
-    """Slice large prompts (e.g., 10K+ tokens) into sequential ~4K-safe rolling tasks so VRAM never overloads."""
+    """Slice prompts of ANY domain (BACKEND, ML, UI, VISION, HYBRID, GENERAL_CODE, etc.) into ~4K-safe rolling tasks."""
     resolved_config = config or load_orchestrator_config()
     worker = (
         resolved_config.workers.vision
@@ -304,7 +332,7 @@ def slice_prompt_into_rolling_chunks(
         in_tok = _estimate_tokens(prompt) + (1024 if domain == "VISION" else 0)
         return [
             WorkChunk(
-                chunk_id="chunk_01_task",
+                chunk_id=f"chunk_01_{domain.lower()}",
                 order=1,
                 domain=domain,
                 worker_model=worker.model_id,
@@ -316,7 +344,6 @@ def slice_prompt_into_rolling_chunks(
             )
         ]
 
-    # Split cleanly along paragraph/line boundaries, falling back to fixed char slices for unbroken blobs
     paragraphs = prompt.splitlines(keepends=True)
     raw_slices: list[str] = []
     current_buf: list[str] = []
@@ -345,10 +372,10 @@ def slice_prompt_into_rolling_chunks(
     rolling_chunks: list[WorkChunk] = []
     for idx, text_part in enumerate(raw_slices, start=1):
         framed = (
-            f"[CONTINUOUS TASK {idx}/{total_parts} for `{target_file}`]\n"
+            f"[CONTINUOUS {domain} TASK {idx}/{total_parts} for `{target_file}`]\n"
             f"Implement this slice cleanly so it composes with prior/subsequent slices:\n\n{text_part}"
         )
-        in_tok = _estimate_tokens(framed) + 256  # +256 headroom for rolling interface summary injection
+        in_tok = _estimate_tokens(framed) + 256
         rolling_chunks.append(
             WorkChunk(
                 chunk_id=f"chunk_{idx:02d}_{domain.lower()}_part{idx}",
@@ -379,7 +406,7 @@ def decompose_contract_into_chunks(
 
     chunks: list[WorkChunk] = []
 
-    def _append_or_subdivide(domain: ChunkDomain, target_file: str, raw_prompt: str, out_tokens: int) -> None:
+    def _append_or_subdivide(domain: DomainCategory, target_file: str, raw_prompt: str, out_tokens: int) -> None:
         sub_chunks = slice_prompt_into_rolling_chunks(
             raw_prompt,
             domain=domain,
@@ -459,7 +486,7 @@ def build_review_packet(
     contract: SystemContract,
     chunk_results: list[dict[str, Any]],
 ) -> OrchestratorReviewPacket:
-    """Create the verification checklist returned to Gemini in Antigravity for post-worker review."""
+    """Create the verification checklist returned to Antigravity for post-worker review."""
     checklist: list[str] = [
         "Verify generated files compile cleanly without syntax or import errors.",
     ]
@@ -491,13 +518,13 @@ def build_review_packet(
 
 
 def build_architect_contract_prompt(user_prompt: str) -> str:
-    """Build the strict JSON-schema instruction for the Antigravity Gemini Architect."""
+    """Build the JSON-schema contract specification for the active model in Antigravity."""
     schema_json = json.dumps(SystemContract.model_json_schema(), indent=2)
     return (
-        "You are the Antigravity Gemini Master Architect. Design a complete, unambiguous JSON "
+        "You are the Antigravity Master Architect. Design a complete, unambiguous JSON "
         "SystemContract for the following engineering request before any local worker writes code.\n"
-        "Any tech stack or framework (FastAPI, Django, Spring Boot, Express, React, Vue, Svelte, PyTorch, "
-        "TensorFlow, Rust, Go, SQL, etc.) is supported. Ensure frontend and backend routes/events match 100%.\n\n"
+        "Any architecture, language, framework, or ML model is supported. "
+        "Ensure frontend and backend routes/events match 100%.\n\n"
         f"USER REQUEST:\n{user_prompt.strip()}\n\n"
         f"REQUIRED JSON SCHEMA:\n{schema_json}\n\n"
         "Respond with valid JSON only."
@@ -505,27 +532,18 @@ def build_architect_contract_prompt(user_prompt: str) -> str:
 
 
 def parse_and_validate_contract(raw_contract: str | dict[str, Any]) -> SystemContract:
-    """Parse raw JSON (stripping optional markdown fences) and validate against `SystemContract`."""
-    if isinstance(raw_contract, dict):
-        return SystemContract.model_validate(raw_contract)
-
-    cleaned = raw_contract.strip()
-    fence_match = re.search(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL)
-    if fence_match:
-        cleaned = fence_match.group(1).strip()
-
-    parsed = json.loads(cleaned)
-    return SystemContract.model_validate(parsed)
+    """Parse raw JSON authored by Antigravity and validate against `SystemContract`."""
+    return SystemContract.model_validate(_extract_json_payload(raw_contract))
 
 
 def generate_contract(
     prompt: str,
     *,
     contract_payload: str | dict[str, Any] | None = None,
-    architect_callable: Callable[[str], str | dict[str, Any]] | None = None,
+    antigravity_host: Callable[[str], str | dict[str, Any]] | None = None,
     config: OrchestratorConfig | None = None,
 ) -> SystemContract:
-    """Validate an Antigravity-authored contract or invoke an injected Gemini architect callback."""
+    """Validate an Antigravity-authored `SystemContract` (zero external API keys, zero local guessing)."""
     resolved_config = config or load_orchestrator_config()
     if not resolved_config.architect.is_decision_maker:
         raise RuntimeError("Architect decision-making is disabled in configuration.")
@@ -533,50 +551,33 @@ def generate_contract(
     if contract_payload is not None:
         return parse_and_validate_contract(contract_payload)
 
-    if architect_callable is not None:
+    if antigravity_host is not None:
         architect_prompt = build_architect_contract_prompt(prompt)
-        raw_output = architect_callable(architect_prompt)
-        return parse_and_validate_contract(raw_output)
+        return parse_and_validate_contract(antigravity_host(architect_prompt))
 
     raise ValueError(
-        "Contract generation requires either `contract_payload` from the Antigravity Gemini host "
-        "or an `architect_callable` Gemini bridge (local Ollama models are forbidden from decision-making)."
+        "Antigravity is the sole Architect: pass `contract_payload` authored by Antigravity "
+        "(or an `antigravity_host` session callback)."
     )
 
 
 # ---------------------------------------------------------------------------
-# Task 3.2: Deterministic & Host-Driven Universal Domain Classifier
+# Task 3.2: Antigravity-Native Intent Routing (Zero API Keys, Zero Regex)
 # ---------------------------------------------------------------------------
 
-_BACKEND_PATTERNS = re.compile(
-    r"\b(fastapi|django|flask|spring\s*boot|express|nestjs|gin|axum|grpc|"
-    r"websocket|websockets|socket|broker\s+socket|rest\s+api|endpoint|uvicorn|"
-    r"asyncio|pinger|webhook|graphql|microservice|auth\s+middleware|redis)\b",
-    re.IGNORECASE,
-)
-_ML_PATTERNS = re.compile(
-    r"\b(pytorch|lightning|torch|tensorflow|keras|jax|sklearn|scikit-learn|xgboost|"
-    r"tensor|transformer|tft|lstm|neural|backtest|"
-    r"dataloader|loss\s+function|volatility\s+calculator|gradient|embedding|training\s+step)\b",
-    re.IGNORECASE,
-)
-_UI_PATTERNS = re.compile(
-    r"\b(react|vue|svelte|angular|next\.?js|nuxt|flutter|swiftui|tailwind|tsx|jsx|"
-    r"component|badge|dashboard|button|modal|card|frontend|navbar|sidebar|css|pill|ui)\b",
-    re.IGNORECASE,
-)
-_VISION_CUE_PATTERNS = re.compile(
-    r"\b(screenshot|mockup|wireframe|image|visual\s+audit|pixel|overflowing)\b",
-    re.IGNORECASE,
-)
-_SYSTEM_DESIGN_PATTERNS = re.compile(
-    r"\b(system\s+design|architecture\s+diagram|high-level\s+design|scalability\s+plan|tradeoffs)\b",
-    re.IGNORECASE,
-)
+
+class AntigravityIntentDecision(BaseModel):
+    """Structured intent classification authored directly by Antigravity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: DomainCategory
+    active_tracks: list[DomainCategory] = Field(min_length=1)
+    requires_vision: bool = False
 
 
 class TaskRouting(BaseModel):
-    """Deterministic routing result mapping a task to active tracks and safe local workers."""
+    """Validated routing result mapping an Antigravity decision to safe local workers."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -587,22 +588,37 @@ class TaskRouting(BaseModel):
     vision_model: str | None = None
 
 
+def build_antigravity_classification_prompt(prompt: str, files: list[str] | None = None) -> str:
+    """Build the schema instruction guiding Antigravity's intent decision for any stack or model."""
+    file_list = files or []
+    schema_json = json.dumps(AntigravityIntentDecision.model_json_schema(), indent=2)
+    return (
+        "Classify the software engineering intent of the request below into the JSON schema.\n"
+        "Any framework, language, or ML architecture is supported across BACKEND, ML, UI, VISION, "
+        "GENERAL_CODE, SYSTEM_DESIGN, or HYBRID.\n\n"
+        f"ATTACHED FILES: {json.dumps(file_list)}\n"
+        f"USER PROMPT:\n{prompt.strip()}\n\n"
+        f"REQUIRED JSON SCHEMA:\n{schema_json}\n\n"
+        "Respond with valid JSON only."
+    )
+
+
 def classify_intent(
     prompt: str,
     files: list[str] | None = None,
+    *,
     contract: SystemContract | None = None,
+    antigravity_decision: DomainCategory | dict[str, Any] | str | None = None,
+    antigravity_host: Callable[[str], str | dict[str, Any]] | None = None,
     config: OrchestratorConfig | None = None,
 ) -> TaskRouting:
-    """Deterministically classify tasks in 0 ms with zero local LLM calls."""
+    """Map Antigravity's architectural decision to the local M5 worker lineup (zero regex, zero API keys)."""
     resolved_config = config or load_orchestrator_config()
     coder_id = resolved_config.workers.coder.model_id
     vision_id = resolved_config.workers.vision.model_id
+    has_image_file = any(Path(f).suffix.lower() in _IMAGE_EXTENSIONS for f in (files or []))
 
-    has_image_file = any(
-        Path(f).suffix.lower() in _IMAGE_EXTENSIONS for f in (files or [])
-    )
-    has_vision_cue = has_image_file or bool(_VISION_CUE_PATTERNS.search(prompt))
-
+    # 1. Derive directly from an Antigravity-authored SystemContract
     if contract is not None:
         contract_tracks: list[DomainCategory] = []
         if contract.backend_contract is not None:
@@ -614,64 +630,51 @@ def classify_intent(
         if contract.general_coding_contract is not None:
             contract_tracks.append("GENERAL_CODE")
 
-        domain: DomainCategory = "HYBRID" if len(contract_tracks) > 1 else contract_tracks[0]
+        resolved_domain: DomainCategory = (
+            "HYBRID" if len(contract_tracks) > 1 else contract_tracks[0]
+        )
         return TaskRouting(
-            domain=domain,
+            domain=resolved_domain,
             active_tracks=list(contract_tracks),
-            requires_vision=has_vision_cue,
+            requires_vision=has_image_file,
             worker_model=coder_id,
-            vision_model=vision_id if has_vision_cue else None,
+            vision_model=vision_id if has_image_file else None,
         )
 
-    matched_tracks: list[DomainCategory] = []
-    if _BACKEND_PATTERNS.search(prompt):
-        matched_tracks.append("BACKEND")
-    if _ML_PATTERNS.search(prompt):
-        matched_tracks.append("ML")
-    if _UI_PATTERNS.search(prompt):
-        matched_tracks.append("UI")
-
-    if len(matched_tracks) > 1:
-        return TaskRouting(
-            domain="HYBRID",
-            active_tracks=list(matched_tracks),
-            requires_vision=has_vision_cue,
-            worker_model=coder_id,
-            vision_model=vision_id if has_vision_cue else None,
+    # 2. Direct domain/JSON decision passed down by Antigravity
+    if antigravity_decision is not None:
+        if isinstance(antigravity_decision, str) and not antigravity_decision.strip().startswith("{"):
+            norm = antigravity_decision.strip().upper()
+            decision_obj = AntigravityIntentDecision(
+                domain=norm,  # type: ignore[arg-type]
+                active_tracks=[norm],  # type: ignore[list-item]
+                requires_vision=(norm == "VISION" or has_image_file),
+            )
+        else:
+            decision_obj = AntigravityIntentDecision.model_validate(
+                _extract_json_payload(antigravity_decision)
+            )
+    elif antigravity_host is not None:
+        cls_prompt = build_antigravity_classification_prompt(prompt, files=files)
+        decision_obj = AntigravityIntentDecision.model_validate(
+            _extract_json_payload(antigravity_host(cls_prompt))
+        )
+    else:
+        raise ValueError(
+            "Antigravity is the sole Decision-Maker: pass `antigravity_decision` or `contract` "
+            "from Antigravity (local models and regex guessing are forbidden)."
         )
 
-    if len(matched_tracks) == 1:
-        single_domain: DomainCategory = matched_tracks[0]
-        return TaskRouting(
-            domain=single_domain,
-            active_tracks=list(matched_tracks),
-            requires_vision=has_vision_cue,
-            worker_model=coder_id,
-            vision_model=vision_id if has_vision_cue else None,
-        )
-
-    if has_vision_cue:
-        return TaskRouting(
-            domain="VISION",
-            active_tracks=["VISION"],
-            requires_vision=True,
-            worker_model=vision_id,
-            vision_model=vision_id,
-        )
-
-    if _SYSTEM_DESIGN_PATTERNS.search(prompt):
-        return TaskRouting(
-            domain="SYSTEM_DESIGN",
-            active_tracks=["SYSTEM_DESIGN"],
-            requires_vision=False,
-            worker_model="antigravity-gemini-architect",
-            vision_model=None,
-        )
-
+    needs_vision = decision_obj.requires_vision or has_image_file or decision_obj.domain == "VISION"
+    primary_worker = (
+        vision_id
+        if decision_obj.domain == "VISION"
+        else ("antigravity-gemini-architect" if decision_obj.domain == "SYSTEM_DESIGN" else coder_id)
+    )
     return TaskRouting(
-        domain="GENERAL_CODE",
-        active_tracks=["GENERAL_CODE"],
-        requires_vision=False,
-        worker_model=coder_id,
-        vision_model=None,
+        domain=decision_obj.domain,
+        active_tracks=list(decision_obj.active_tracks),
+        requires_vision=needs_vision,
+        worker_model=primary_worker,
+        vision_model=vision_id if needs_vision else None,
     )
