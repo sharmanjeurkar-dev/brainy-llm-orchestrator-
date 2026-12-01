@@ -1,0 +1,40 @@
+name: Sync PR Review Findings to GitHub Issues
+
+on:
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull Request number to scan for CodeRabbit/Greptile review comments"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  sync-review-issues:
+    # Run automatically for AI review bots (CodeRabbit / Greptile) or manual dispatch
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      contains(fromJSON('["coderabbitai[bot]", "greptile-apps[bot]"]'), github.event.review.user.login)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Convert actionable PR review comments into deduplicated GitHub Issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.inputs.pr_number || github.event.pull_request.number }}
+        run: |
+          python scripts/sync_pr_review_issues.py --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER"
